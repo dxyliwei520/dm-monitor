@@ -52,6 +52,7 @@ namespace DmMonitor
         float _ramUsed = -1, _ramTotal = -1;
         float _gpuFan = -1;
         float _cpuFanRpm = -1;
+        double _maxFanRpm = 2800;   // CPU 风扇满转转速（可在 dm-monitor.ini 里用 MaxCpuFanRpm 覆盖）
         string _diskText = "—";
         float _diskMax = -1;
 
@@ -68,6 +69,24 @@ namespace DmMonitor
             ShowInTaskbar = true;
             DoubleBuffered = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+            try
+            {
+                string ini = Path.Combine(Application.StartupPath, "dm-monitor.ini");
+                if (File.Exists(ini))
+                {
+                    foreach (string line in File.ReadAllLines(ini))
+                    {
+                        string t = line.Trim();
+                        int eq = t.IndexOf('=');
+                        if (eq > 0 && t.Substring(0, eq).Trim().Equals("MaxCpuFanRpm", StringComparison.OrdinalIgnoreCase))
+                        {
+                            double v;
+                            if (double.TryParse(t.Substring(eq + 1).Trim(), out v) && v >= 500) _maxFanRpm = v;
+                        }
+                    }
+                }
+            }
+            catch { }
             try { File.WriteAllText(LogPath, "DM 监控 启动 " + DateTime.Now.ToString("HH:mm:ss") + "\r\n"); } catch { }
 
             BuildHeader();
@@ -277,10 +296,11 @@ namespace DmMonitor
             SetBar(_diskTrack, _diskFill, dMax > 0 ? dMax : -1);
 
             float fan, rpm2; lock (_lock) { fan = _gpuFan; rpm2 = _cpuFanRpm; }
-            string cpuFanTxt = rpm2 > 0 ? "CPU " + rpm2.ToString("0") + " RPM" : "CPU —";
-            _lblFan.Text = cpuFanTxt + "   显卡 " + (fan >= 0 ? fan.ToString("0") + "%" : "—");
+            int cpuPct = rpm2 > 0 ? (int)Math.Round(Math.Min(100.0, rpm2 / _maxFanRpm * 100.0)) : -1;
+            _lblFan.Text = (cpuPct >= 0 ? "CPU " + cpuPct + "%" : "CPU —")
+                         + "   显卡 " + (fan >= 0 ? fan.ToString("0") + "%" : "—");
             _lblFan.ForeColor = C_TEXT;
-            SetBar(_fanTrack, _fanFill, fan);
+            SetBar(_fanTrack, _fanFill, Math.Max(cpuPct, (int)fan));
 
             try
             {
