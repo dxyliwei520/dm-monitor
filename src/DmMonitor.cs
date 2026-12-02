@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -34,9 +36,9 @@ namespace DmMonitor
         static readonly Color C_RED = Color.FromArgb(255, 107, 107);
         static readonly string LogPath = Path.Combine(Path.GetTempPath(), "dm-monitor.log");
 
-        Label _lblCpu, _lblGpu, _lblVram, _lblRam, _lblDisk, _lblFan;
-        Panel _cpuTrack, _gpuTrack, _vramTrack, _ramTrack, _diskTrack, _fanTrack;
-        Panel _cpuFill, _gpuFill, _vramFill, _ramFill, _diskFill, _fanFill;
+        Label _lblCpu, _lblGpu, _lblVram, _lblRam, _lblDisk, _lblFan, _lblFps;
+        Panel _cpuTrack, _gpuTrack, _vramTrack, _ramTrack, _diskTrack, _fanTrack, _fpsTrack;
+        Panel _cpuFill, _gpuFill, _vramFill, _ramFill, _diskFill, _fanFill, _fpsFill;
         Label _btnFold, _btnClose;
         System.Windows.Forms.Timer _foldAnim;
         int _fullH, _headH, _foldTarget;
@@ -53,6 +55,8 @@ namespace DmMonitor
         float _gpuFan = -1;
         float _cpuFanRpm = -1;
         double _maxFanRpm = 2800;   // CPU 风扇满转转速（可在 dm-monitor.ini 里用 MaxCpuFanRpm 覆盖）
+        PresentMonReader _pm;
+        string _pmProc = "";
         string _diskText = "—";
         float _diskMax = -1;
 
@@ -63,7 +67,7 @@ namespace DmMonitor
             Text = "DM 监控";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
-            ClientSize = new Size(356, 358);
+            ClientSize = new Size(356, 412);
             BackColor = C_BG;
             TopMost = true;
             ShowInTaskbar = true;
@@ -96,6 +100,7 @@ namespace DmMonitor
             _lblRam = BuildRow("内存", 208, out _ramTrack, out _ramFill, C_ORANGE);
             _lblDisk = BuildRow("固态", 262, out _diskTrack, out _diskFill, C_RED);
             _lblFan = BuildRow("风扇", 316, out _fanTrack, out _fanFill, C_BLUE);
+            _lblFps = BuildRow("帧数", 370, out _fpsTrack, out _fpsFill, C_GREEN);
 
             // 按系统 DPI 放大整体布局（AutoScaleMode.Dpi + PerMonitorV2 清单）
 
@@ -232,6 +237,23 @@ namespace DmMonitor
         void DragEnd(object s, MouseEventArgs e) { _dragging = false; }
         protected override void OnMouseUp(MouseEventArgs e) { _dragging = false; base.OnMouseUp(e); }
 
+        [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        static string ForegroundProcessName()
+        {
+            try
+            {
+                IntPtr h = GetForegroundWindow();
+                if (h == IntPtr.Zero) return "";
+                uint pid;
+                GetWindowThreadProcessId(h, out pid);
+                if (pid == 0) return "";
+                using (Process p = Process.GetProcessById((int)pid)) return p.ProcessName;
+            }
+            catch { return ""; }
+        }
+
         // ---- 折叠 / 展开 ----
         void ToggleFold()
         {
@@ -301,6 +323,13 @@ namespace DmMonitor
                          + "   显卡 " + (fan >= 0 ? fan.ToString("0") + "%" : "—");
             _lblFan.ForeColor = C_TEXT;
             SetBar(_fanTrack, _fanFill, Math.Max(cpuPct, (int)fan));
+
+            // 帧数（PresentMon）
+            double fFps = 0, fMs = 0, fLow = 0;
+            if (_pm != null) _pm.GetFps(out fFps, out fMs, out fLow);
+            _lblFps.Text = fFps > 0 ? fFps.ToString("0") + " FPS" : "—";
+            _lblFps.ForeColor = fFps >= 100 ? C_GREEN : (fFps >= 50 ? Color.FromArgb(255, 210, 90) : C_RED);
+            SetBar(_fpsTrack, _fpsFill, fFps > 0 ? (int)Math.Round(Math.Min(100.0, fFps / 240.0 * 100.0)) : -1);
 
             try
             {
@@ -509,6 +538,25 @@ namespace DmMonitor
                     }
                     catch { }
                 }
+                // 帧数：跟随前台窗口的进程（每 2 秒检查一次）
+                if (tick % 2 == 0)
+                {
+                    try
+                    {
+                        string fg = ForegroundProcessName();
+                        if (fg != _pmProc)
+                        {
+                            if (_pm != null) { try { _pm.Stop(); } catch { } _pm = null; }
+                            _pmProc = fg;
+                            if (!string.IsNullOrEmpty(fg) && fg != "DM监控" && fg != "explorer")
+                            {
+                                _pm = new PresentMonReader(fg, delegate { });
+                                try { _pm.Start(); } catch { _pm = null; }
+                            }
+                        }
+                    }
+                    catch { }
+                }
                 tick++;
 
                 Thread.Sleep(1000);
@@ -632,5 +680,373 @@ namespace DmMonitor
         {
             try { if (_ok) nvmlShutdown(); } catch { }
         }
+    }
+
+    internal sealed class PresentMonReader
+
+    {
+
+        private struct Frame
+
+        {
+
+            public DateTime At;
+
+            public double Ms;
+
+        }
+
+
+
+        private readonly string processName;
+
+        private readonly Action<string> status;
+
+        private readonly object sync = new object();
+
+        private readonly Queue<Frame> frames = new Queue<Frame>();
+
+        private Process proc;
+
+        private Thread reader;
+
+        private volatile bool running;
+
+        private double fps;
+
+        private double frameMs;
+
+        private double lowFps;
+
+
+
+        public PresentMonReader(string processName, Action<string> status)
+
+        {
+
+            this.processName = processName;
+
+            this.status = status;
+
+        }
+
+
+
+        public void Start()
+
+        {
+
+            string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "PresentMon.exe");
+
+            if (!File.Exists(exe))
+
+            {
+
+                SetStatus("找不到 PresentMon.exe");
+
+                return;
+
+            }
+
+            ProcessStartInfo psi = new ProcessStartInfo();
+
+            psi.FileName = exe;
+
+            psi.Arguments = "--process_name \"" + processName + "\" --output_stdout --no_console_stats --v1_metrics --terminate_on_proc_exit --session_name DmGameMonitor --stop_existing_session";
+
+            psi.UseShellExecute = false;
+
+            psi.CreateNoWindow = true;
+
+            psi.RedirectStandardOutput = true;
+
+            psi.RedirectStandardError = true;
+
+            proc = new Process();
+
+            proc.StartInfo = psi;
+
+            proc.Start();
+
+            running = true;
+
+            SetStatus("监控中");
+
+            reader = new Thread(ReadLoop);
+
+            reader.IsBackground = true;
+
+            reader.Name = "presentmon-reader";
+
+            reader.Start();
+
+            Thread err = new Thread(ReadError);
+
+            err.IsBackground = true;
+
+            err.Name = "presentmon-err";
+
+            err.Start();
+
+        }
+
+
+
+        private void ReadLoop()
+
+        {
+
+            int msIndex = -1;
+
+            try
+
+            {
+
+                string line;
+
+                while (running && (line = proc.StandardOutput.ReadLine()) != null)
+
+                {
+
+                    if (line.Length == 0) continue;
+
+                    if (msIndex < 0)
+
+                    {
+
+                        List<string> h = SplitCsv(line);
+
+                        for (int i = 0; i < h.Count; i++)
+
+                        {
+
+                            if (string.Equals(h[i].Trim(), "MsBetweenPresents", StringComparison.OrdinalIgnoreCase)) { msIndex = i; break; }
+
+                        }
+
+                        continue;
+
+                    }
+
+                    List<string> c = SplitCsv(line);
+
+                    if (c.Count <= msIndex) continue;
+
+                    double ms;
+
+                    if (double.TryParse(c[msIndex].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out ms) && ms > 0.01)
+
+                        AddFrame(ms);
+
+                }
+
+            }
+
+            catch { }
+
+            if (running)
+
+            {
+
+                SetStatus("游戏已退出 / FPS 停止");
+
+            }
+
+        }
+
+
+
+        private void ReadError()
+
+        {
+
+            try
+
+            {
+
+                string line;
+
+                while ((line = proc.StandardError.ReadLine()) != null)
+
+                {
+
+                    if (line.IndexOf("access denied", StringComparison.OrdinalIgnoreCase) >= 0 ||
+
+                        line.IndexOf("administrative", StringComparison.OrdinalIgnoreCase) >= 0)
+
+                        SetStatus("FPS 需要管理员权限");
+
+                    else if (line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+
+                        SetStatus(line.Length > 80 ? line.Substring(0, 80) : line);
+
+                }
+
+            }
+
+            catch { }
+
+        }
+
+
+
+        private void AddFrame(double ms)
+
+        {
+
+            DateTime now = DateTime.UtcNow;
+
+            lock (sync)
+
+            {
+
+                frames.Enqueue(new Frame { At = now, Ms = ms });
+
+                while (frames.Count > 0 && (now - frames.Peek().At).TotalSeconds > 5.0)
+
+                    frames.Dequeue();
+
+
+
+                double sum = 0;
+
+                int n = 0;
+
+                List<double> all = new List<double>();
+
+                foreach (Frame f in frames)
+
+                {
+
+                    all.Add(f.Ms);
+
+                    if ((now - f.At).TotalSeconds <= 1.0) { sum += f.Ms; n++; }
+
+                }
+
+                if (n > 0)
+
+                {
+
+                    frameMs = sum / n;
+
+                    fps = 1000.0 / frameMs;
+
+                }
+
+                if (all.Count >= 20)
+
+                {
+
+                    all.Sort();
+
+                    int worst = Math.Max(1, all.Count / 100);
+
+                    double s = 0;
+
+                    for (int i = 0; i < worst; i++) s += all[i];
+
+                    lowFps = 1000.0 / (s / worst);
+
+                }
+
+                else lowFps = fps;
+
+            }
+
+        }
+
+
+
+        public void GetFps(out double f, out double ms, out double low)
+
+        {
+
+            lock (sync) { f = fps; ms = frameMs; low = lowFps; }
+
+        }
+
+
+
+        public void Stop()
+
+        {
+
+            running = false;
+
+            try
+
+            {
+
+                if (proc != null && !proc.HasExited)
+
+                {
+
+                    proc.Kill();
+
+                    proc.WaitForExit(2000);
+
+                }
+
+            }
+
+            catch { }
+
+            try { if (reader != null) reader.Join(1500); } catch { }
+
+            proc = null;
+
+        }
+
+
+
+        private void SetStatus(string s)
+
+        {
+
+            try { if (status != null) status(s); } catch { }
+
+        }
+
+
+
+        private static List<string> SplitCsv(string line)
+
+        {
+
+            List<string> result = new List<string>();
+
+            StringBuilder sb = new StringBuilder();
+
+            bool quote = false;
+
+            for (int i = 0; i < line.Length; i++)
+
+            {
+
+                char ch = line[i];
+
+                if (ch == '"')
+
+                {
+
+                    if (quote && i + 1 < line.Length && line[i + 1] == '"') { sb.Append('"'); i++; }
+
+                    else quote = !quote;
+
+                }
+
+                else if (ch == ',' && !quote) { result.Add(sb.ToString()); sb.Length = 0; }
+
+                else sb.Append(ch);
+
+            }
+
+            result.Add(sb.ToString());
+
+            return result;
+
+        }
+
     }
 }
