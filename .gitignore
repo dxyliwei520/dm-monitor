@@ -1,0 +1,19 @@
+# 编译产物
+*.exe
+*.pdb
+*.obj
+
+# 第三方依赖（自行从 LibreHardwareMonitor releases 解压到 libs/）
+libs/*.dll
+libs/*.pdb
+libs/*.xml
+
+# 构建缓存
+bin/
+obj/
+.vs/
+
+# 日志/截图
+*.log
+*.png
+!docs/*.png
